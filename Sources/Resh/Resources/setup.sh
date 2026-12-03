@@ -136,10 +136,10 @@ prepare_rex_config() {
     {
         say "-- >>> $marker >>>"
         if [[ -n $adapter ]]; then
-            printf 'assert(loadfile(%s))(%s)\n' "$(lua_quote "$module")" "$(lua_quote "$tools_reference")"
+            printf 'assert(loadfile(%s))(%s)\n' "$(lua_path "$module")" "$(lua_path "$tools_reference")"
         else
             local quoted_executable
-            quoted_executable=$(lua_quote "$executable")
+            quoted_executable=$(lua_path "$executable")
             cat <<LUA
 do
   local result = rex.exec({ $quoted_executable, "print-rex-startup-lua" }, { timeout = 5 })
@@ -151,7 +151,7 @@ end
 LUA
         fi
         say "-- <<< $marker <<<"
-    } > "$work/block"
+    } > "$temp_dir/block"
     # Only the managed block is replaced; bindings elsewhere remain untouched.
     REX_CONFIG_PATH="$config" LEGACY_RESH_LOAD="dofile($(lua_quote "$HOME/Library/Application Support/resh/resh.lua"))" \
     awk -v marker="$marker" '
@@ -182,8 +182,8 @@ LUA
             }
             if (!found) { if (lines) print ""; printf "%s", block }
         }
-    ' "$work/block" "$work/config.before" > "$work/config.after"
-    touch "$work/config.after.exists"
+    ' "$temp_dir/block" "$temp_dir/config.before" > "$temp_dir/config.after"
+    touch "$temp_dir/config.after.exists"
 }
 
 lua_quote() {
@@ -196,11 +196,18 @@ lua_quote() {
     printf '"%s"' "$value"
 }
 
+lua_path() {
+    case "$1" in
+        "$HOME"/*) printf 'os.getenv("HOME") .. %s' "$(lua_quote "${1#"$HOME"}")" ;;
+        *) lua_quote "$1" ;;
+    esac
+}
+
 confirm_setup() {
     local prompt='Install resh files? [y/N] ' answer
     if [[ $1 == true ]]; then
         say "Update $config:"
-        sed 's/^/  /' "$work/block"
+        sed 's/^/  /' "$temp_dir/block"
         prompt='Apply changes? [y/N] '
     fi
     if [[ $is_confirmed == true ]]; then return 0; fi
@@ -266,7 +273,7 @@ cleanup() {
     [[ -z $pending_file ]] || rm -f -- "$pending_file"
     pending_file=
     if [[ $is_config_applied == true && $is_setup_complete == false ]]; then
-        restore_file "$config" "$work/config.before" "$work/config.after"
+        restore_file "$config" "$temp_dir/config.before" "$temp_dir/config.after"
     fi
     for ((i=${#targets[@]}-1; i>=0; i--)); do
         stage=${stages[i]} target=${targets[i]}
@@ -278,10 +285,10 @@ cleanup() {
         fi
         rm -rf -- "$stage"
     done
-    if [[ $is_reload_attempted == true && $is_setup_complete == false ]] && unchanged "$config" "$work/config.before"; then
+    if [[ $is_reload_attempted == true && $is_setup_complete == false ]] && unchanged "$config" "$temp_dir/config.before"; then
         "${rex_command[@]}" config reload >/dev/null 2>&1
     fi
-    [[ -z $work ]] || rm -rf -- "$work"
+    [[ -z $temp_dir ]] || rm -rf -- "$temp_dir"
     exit "$status"
 }
 
@@ -289,46 +296,49 @@ main() {
     is_confirmed=false is_config_explicit=false
     config="" executable="" source="" adapter="" marker=resh
     targets=() stages=()
-    work="" pending_file=""
+    temp_dir="" pending_file=""
     is_config_applied=false is_setup_complete=false is_reload_attempted=false
     parse_options "$@"
     configure_environment
     check_rex
     umask 077
-    work=$(mktemp -d "${TMPDIR:-/tmp}/resh-setup.XXXXXX")
+    temp_dir=$(mktemp -d "${TMPDIR:-/tmp}/resh-setup.XXXXXX")
     trap cleanup EXIT
     trap 'exit 130' INT
     trap 'exit 143' TERM
-    snapshot_file "$config" "$work/config.before"
+    snapshot_file "$config" "$temp_dir/config.before"
     prepare_rex_config
     local changed=false
-    cmp -s "$work/config.before" "$work/config.after" || changed=true
+    cmp -s "$temp_dir/config.before" "$temp_dir/config.after" || changed=true
     if [[ $changed == true || -n $source || -n $adapter ]]; then
         if ! confirm_setup "$changed"; then return 0; fi
     fi
     if [[ -n $adapter ]]; then
         install_entry "$adapter" "$module"
     elif [[ -n $source ]]; then
-        local destination="$HOME/Library/Application Support/resh"
-        install_entry "$source/resh" "$destination/resh"
-        install_entry "$source/resh_Resh.bundle" "$destination/resh_Resh.bundle"
-        ln -s "$destination/resh" "$work/command"
-        install_entry "$work/command" "$executable"
+        local install_dir="$HOME/Library/Application Support/resh"
+        install_entry "$source/resh" "$install_dir/resh"
+        install_entry "$source/resh_Resh.bundle" "$install_dir/resh_Resh.bundle"
+
+        local launcher="$temp_dir/resh-launcher"
+        printf '#!/bin/bash\nexec %q "$@"\n' "$install_dir/resh" > "$launcher"
+        chmod 755 "$launcher"
+        install_entry "$launcher" "$executable"
         "$executable" print-rex-startup-lua >/dev/null
     fi
-    unchanged "$config" "$work/config.before" || die 'Rex config changed during setup; refusing to overwrite concurrent edits.'
+    unchanged "$config" "$temp_dir/config.before" || die 'Rex config changed during setup; refusing to overwrite concurrent edits.'
     if [[ $changed == true ]]; then
-        if [[ -f $work/config.before.exists ]]; then
+        if [[ -f $temp_dir/config.before.exists ]]; then
             local backup
             backup=$(mktemp "$config.resh-backup-XXXXXX")
-            cp -p "$work/config.before" "$backup"
+            cp -p "$temp_dir/config.before" "$backup"
             say "Rex config backup: $backup"
         fi
-        atomic_copy "$work/config.after" "$config" true
+        atomic_copy "$temp_dir/config.after" "$config" true
         is_config_applied=true
     fi
     "${rex_command[@]}" config check "$config" --json >/dev/null
-    unchanged "$config" "$work/config.after" || die 'Rex config changed during setup; reload was not attempted.'
+    unchanged "$config" "$temp_dir/config.after" || die 'Rex config changed during setup; reload was not attempted.'
     if [[ $is_rex_server_running == true ]]; then
         is_reload_attempted=true
         "${rex_command[@]}" config reload >/dev/null

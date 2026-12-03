@@ -462,14 +462,11 @@ struct ReshMain {
         try ServiceLauncher().start(mode, executable: RexIntegration.executablePath(), configurationPath: configurationPath, debug: debug)
     }
     nonisolated private static func setup(_ arguments: [String]) throws {
-        guard let script = Bundle.module.url(forResource: "setup", withExtension: "sh") else {
+        guard let setupScript = Bundle.module.url(forResource: "setup", withExtension: "sh") else {
             throw ReshError("The resh setup resources are missing. Reinstall resh.")
         }
         let executablePath = try RexIntegration.executablePath()
-        let directory = URL(fileURLWithPath: executablePath).resolvingSymlinksInPath().deletingLastPathComponent()
-        let source = FileManager.default.fileExists(atPath: directory.appendingPathComponent("install.sh").path)
-            ? ["--source", directory.path] : []
-        let argv = (["/bin/bash", script.path, "--executable", executablePath] + source + arguments).map { strdup($0) } + [nil]
+        let argv = (["/bin/bash", setupScript.path, "--executable", executablePath] + arguments).map { strdup($0) } + [nil]
         defer { argv.forEach { free($0) } }
         // Keep the foreground terminal so setup can read confirmation from /dev/tty.
         _ = argv.withUnsafeBufferPointer { execv("/bin/bash", $0.baseAddress!) }

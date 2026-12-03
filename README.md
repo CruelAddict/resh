@@ -43,6 +43,18 @@ brew install zoxide fd
 Set up [`zoxide`](https://github.com/ajeetdsouza/zoxide#installation) to
 track the directories you visit.
 
+### Manual install
+
+If you're installing resh without Homebrew, download the archive, unpack it and
+run `bash install.sh`. It'll copy the installation files into
+`~/Library/Application Support/resh` and set up resh. To upgrade, repeat the same
+procedure with the new version.
+
+If you want to have resh installed in a directory of your choice, unpack the
+archive there and run `./resh setup`. If you use a package manager (e.g. `mise`)
+that provides a stable binary path, make sure to use that path while calling
+`resh setup`.
+
 ## Using resh
 
 Press `⌘S` in Rex to open resh. Choose the `Sessions` view to switch to an open
