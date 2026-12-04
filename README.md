@@ -23,10 +23,10 @@ between sessions and agents across multiple hosts.
 
 ## Install
 
-Requires macOS 15+ and Rex. Rex is currently in closed beta and does not provide
-a proper API for a plugin such as resh, so things might and will likely break.
+Requires macOS 15+ and [Rex](https://www.superlogical.com/rex/).
 
-Enable **Rex Settings → Rex Server → Remote Control** to allow session switching.
+In Rex, go to **Settings → General → Client Info** and enable **Remote Control**
+to allow session switching.
 
 ```sh
 brew install CruelAddict/tap/resh
