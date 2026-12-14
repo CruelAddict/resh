@@ -381,7 +381,6 @@ final class PanelView: NSView, NSTableViewDataSource, NSTableViewDelegate, NSTex
     private let emptyLabel = NSTextField(labelWithString: "")
     private let errorLabel = NSTextField(wrappingLabelWithString: "")
     private let errorScroll = OverlayScrollView()
-    private let retry = NSButton(title: "Retry", target: nil, action: nil)
     private var sources: [SourceDefinition] = []
     private var keymap = Keymap.defaults
     private var keyModes = ["resh"]
@@ -488,11 +487,6 @@ final class PanelView: NSView, NSTableViewDataSource, NSTableViewDelegate, NSTex
         errorScroll.borderType = .noBorder
         errorScroll.documentView = errorLabel
         addSubview(errorScroll)
-        retry.isBordered = false
-        retry.font = .systemFont(ofSize: 11)
-        retry.target = self
-        retry.action = #selector(retryClicked)
-        addSubview(retry)
 
         bindModel()
         apply(theme: model.theme)
@@ -586,7 +580,6 @@ final class PanelView: NSView, NSTableViewDataSource, NSTableViewDelegate, NSTex
             guard let self else { return }
             errorLabel.stringValue = message
             errorScroll.isHidden = message.isEmpty
-            retry.isHidden = message.isEmpty || !model.canRetry
             emptyLabel.isHidden = !rows.isEmpty || showsNewSession || model.configurationError != nil
             scroll.isHidden = model.configurationError != nil
             needsLayout = true
@@ -725,13 +718,17 @@ final class PanelView: NSView, NSTableViewDataSource, NSTableViewDelegate, NSTex
         if let index = sources.firstIndex(where: { $0.id == activeScope }) {
             sourceContainer.scrollToVisible(sourceButtons[index].frame)
         }
-        let errorHeight: CGFloat = errorScroll.isHidden ? 0 : 44
-        errorScroll.frame = NSRect(x: 14, y: PanelLayout.listTop + 8, width: width - 80, height: 28)
-        let area = NSRect(x: 0, y: 0, width: errorScroll.contentSize.width, height: CGFloat.greatestFiniteMagnitude)
-        errorLabel.frame = NSRect(x: 0, y: 0, width: errorScroll.contentSize.width,
-            height: max(28, ceil(errorLabel.cell?.cellSize(forBounds: area).height ?? 0)))
-        retry.frame = NSRect(x: width - 58, y: PanelLayout.listTop + 8, width: 44, height: 24)
-        let y = PanelLayout.listTop + errorHeight, listHeight = PanelLayout.listHeight(resultCount: rows.count)
+        let y = PanelLayout.listTop(hasError: !errorScroll.isHidden)
+        if !errorScroll.isHidden {
+            let inset: CGFloat = 16
+            let area = NSRect(x: 0, y: 0, width: width - inset * 2, height: CGFloat.greatestFiniteMagnitude)
+            let textHeight = ceil(errorLabel.cell?.cellSize(forBounds: area).height ?? 0)
+            let visibleHeight = min(textHeight, PanelLayout.rowHeight)
+            errorScroll.frame = NSRect(x: inset, y: (sourceScroll.frame.maxY + y - visibleHeight) / 2,
+                width: area.width, height: visibleHeight)
+            errorLabel.frame = NSRect(x: 0, y: 0, width: area.width, height: textHeight)
+        }
+        let listHeight = PanelLayout.listHeight(resultCount: rows.count)
         scroll.frame = NSRect(x: padding, y: y, width: width - padding, height: listHeight)
         table.tableColumns.first?.width = scroll.contentSize.width
         emptyLabel.frame = NSRect(x: 14, y: y + 5, width: width - 28, height: 19)
@@ -899,5 +896,4 @@ final class PanelView: NSView, NSTableViewDataSource, NSTableViewDelegate, NSTex
         model.selection = table.clickedRow
         model.openSelection()
     }
-    @objc private func retryClicked() { model.retry() }
 }

@@ -62,22 +62,6 @@ extension KeyboardLayouts {
     ].map { ($0 + $0.uppercased()).map(String.init) })
 }
 
-final class SnapshotStub: RexSnapshotProviding, @unchecked Sendable {
-    private let lock = NSLock()
-    private var responses: [Result<RexSnapshot, Error>]
-    private var count = 0
-    var calls: Int { lock.lock(); defer { lock.unlock() }; return count }
-
-    init(_ responses: [Result<RexSnapshot, Error>]) { self.responses = responses }
-
-    func snapshot(target: RexTarget, rexAppPID: Int32?) throws -> RexSnapshot {
-        lock.lock(); defer { lock.unlock() }
-        count += 1
-        guard !responses.isEmpty else { throw ReshError("Unexpected snapshot request") }
-        return try responses.removeFirst().get()
-    }
-}
-
 final class RexBridgeStub: CommandRunning, @unchecked Sendable {
     let directory: URL
     let tools = Tools(rex: "/not/rex", zoxide: nil, fd: nil, rexApp: "/not/Rex.app")

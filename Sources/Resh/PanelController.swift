@@ -31,13 +31,12 @@ final class PanelController: NSObject, NSWindowDelegate {
     private static let permissionPromptBundleID = "com.apple.UserNotificationCenter"
 
     init(service: ReshService, tools: Tools, sessions: [RexSession] = [], configurationURL: URL? = nil,
-         snapshotProvider: (any RexSnapshotProviding)? = nil,
          readWindowFrame: @escaping @Sendable (Int32?) -> CGRect? = { $0.flatMap { PanelPlacement.windowFrame(rexAppPID: $0) } },
          readScreens: @escaping () -> [NSScreen] = { NSScreen.screens },
          readWindowVisibility: @escaping @MainActor (NSWindow) -> Bool = { $0.occlusionState.contains(.visible) },
          readTheme: @escaping @Sendable (String, Bool) throws -> RexTheme = { try RexTheme.read(rexApp: $0, systemIsDark: $1) }) {
         self.model = SearchModel(service: service, tools: tools, sessions: sessions, configurationURL: configurationURL,
-            snapshotProvider: snapshotProvider, readTheme: readTheme)
+            readTheme: readTheme)
         self.readWindowFrame = readWindowFrame
         self.readScreens = readScreens
         self.readWindowVisibility = readWindowVisibility
@@ -104,11 +103,9 @@ final class PanelController: NSObject, NSWindowDelegate {
         display()
     }
 
-    func present(error: Error, retry: @escaping () -> Void) {
-        let pendingQuery = model.isOpening ? model.query : nil
+    func present(error: Error) {
         rexAppPID = nil
-        model.failOpening(error, retry: retry)
-        if let pendingQuery { model.query = pendingQuery }
+        model.failOpening(error)
         display()
     }
 

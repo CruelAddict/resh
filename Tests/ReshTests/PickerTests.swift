@@ -264,7 +264,7 @@ extension PickerTests {
         defer { controller.dismiss(focusRex: false); controller.model.clear() }
         func present() -> Bool {
             if state == "error" {
-                controller.present(error: ReshError("Cannot connect"), retry: {})
+                controller.present(error: ReshError("Cannot connect"))
             } else {
                 controller.presentLoading()
                 if state == "ready" {
@@ -726,42 +726,32 @@ extension PickerTests {
         #expect(selectedService.recentSessionIDs() == ["s"])
     }
 
-    @Test(arguments: [false, true])
-    @MainActor func retryAfterFailedSelection(_ currentMissing: Bool) async throws {
+    @Test(arguments: ["edit", "reopen"])
+    @MainActor func failedSessionSelection(_ nextAction: String) async throws {
         let stub = try CommandStub { arguments in
-            if arguments.contains("hosts") { return ["hosts": []] }
-            if arguments.contains("client") {
-                return ["clients": [["client_id": "client:test", "info": ["kind": "app", "platform": "macos"]]]]
-            }
-            if arguments.contains("ls") { return ["sessions": [["session_id": "current", "label": "Current"]]] }
             if arguments.contains("session.select") {
                 throw ReshError("Remote Control disabled", userMessage: "Enable Remote Control")
             }
             throw ReshError("Unexpected command: \(arguments)")
         }
-        let provider = SnapshotStub([
-            .success(RexSnapshot(client: "client:test", rexAppPID: 1, sessions: [RexSession(sessionID: "new", label: "Fresh session")])),
-        ])
         let service = ReshService(client: RexClient(tools: stub.tools, target: RexTarget(clientID: "client:test"), runner: stub),
-            stateURL: stub.directory.appendingPathComponent("state.json"))
-        let config = stub.directory.appendingPathComponent("config.toml")
-        try "".write(to: config, atomically: true, encoding: .utf8)
-        let model = SearchModel(service: service, tools: stub.tools,
-            sessions: [RexSession(sessionID: "old", label: "Session")],
-            configurationURL: config, snapshotProvider: provider, readTheme: { _, _ in .fixture })
+            stateURL: nil)
+        let sessions = [RexSession(sessionID: "a", label: "Work"), RexSession(sessionID: "b", label: "Home")]
+        let model = SearchModel(service: service, tools: stub.tools, sessions: sessions,
+            configurationURL: ConfigurationFile.emptyFixture, readTheme: { _, _ in .fixture })
         defer { model.clear() }
-        model.loadInitial()
-        await model.loadingTask?.value
-        if currentMissing {
-            model.prepare(service: service, sessions: [RexSession(sessionID: "old", label: "Session")], currentSessionID: "current")
-        }
-        model.query = "session"
+        model.query = "work"
         await model.openSelection()?.value
-        #expect(model.error != nil && model.canRetry)
-        model.retry()
-        await model.loadingTask?.value
-        #expect(model.error == nil && model.query == "session")
-        #expect(model.results.map(\.title) == ["Fresh session"])
+        #expect(model.error != nil && model.selected?.id == "a")
+        if nextAction == "edit" {
+            model.query = "home"
+            #expect(model.error == nil && model.selected?.id == "b")
+        } else {
+            let attempt = try #require(model.openSelection())
+            #expect(model.error == nil && model.query == "work")
+            await attempt.value
+            #expect(model.error != nil && model.selected?.id == "a")
+        }
     }
 
     @Test @MainActor func restoredStateWaitsForCompleteCatalog() async throws {

@@ -5,7 +5,13 @@ import Combine
 
 @MainActor
 final class SearchModel: ObservableObject {
-    @Published var query = "" { didSet { updateResults(); selectFirstResult() } }
+    @Published var query = "" {
+        didSet {
+            if query != oldValue, error != persistentError { error = persistentError }
+            updateResults()
+            selectFirstResult()
+        }
+    }
     @Published private(set) var scope: SearchScope = .sessions
     @Published var selection = 0
     @Published var isLoading = true
@@ -52,13 +58,14 @@ final class SearchModel: ObservableObject {
     private var rexAppPID: Int32?
     let catalog: SessionStore
     private(set) var keymapError: String?
+    private var openingError: String?
+    private var persistentError: String? { configurationError ?? keymapError ?? openingError }
     private let focusTracker: RexFocusTracker?
     private var observedFocus: String?
     private var stateReconciliationTask: Task<Void, Never>?
     private var pendingCreation: (name: String, sessionID: String, host: RexHost?)?
     private var isBackgroundActive = false
     private var subscriptions = Set<AnyCancellable>()
-    private let snapshotProvider: any RexSnapshotProviding
     private let sourceRunner: any CommandRunning
     private let readPreferences: @Sendable () -> [String: Any]
     private let readFocusedSession: @MainActor (Int32?) -> String?
@@ -81,11 +88,9 @@ final class SearchModel: ObservableObject {
     private var attentionGeneration = 0
     private var isAttentionActive = false
     var onDismiss: ((Bool) -> Void)?
-    var onRetryOpening: (() -> Void)?
     private var generation = 0
 
     init(service: ReshService, tools: Tools, sessions: [RexSession] = [], recentSessionIDs: [String] = [], configurationURL: URL? = nil,
-         snapshotProvider: (any RexSnapshotProviding)? = nil,
          sourceRunner: any CommandRunning = SystemCommandRunner(),
          readTheme: @escaping @Sendable (String, Bool) throws -> RexTheme = { try RexTheme.read(rexApp: $0, systemIsDark: $1) },
          readPreferences: @escaping @Sendable () -> [String: Any] = { RexTheme.preferences(keys: ["Workspace.programActivitySeen"]) },
@@ -102,7 +107,6 @@ final class SearchModel: ObservableObject {
             self.configuration = .defaults
             self.configurationError = error.localizedDescription + "\nFix the configuration and run resh service restart."
         }
-        self.snapshotProvider = snapshotProvider ?? RexDataConnection(tools: tools)
         self.sourceRunner = sourceRunner
         self.readPreferences = readPreferences
         let tracker = readFocusedSession == nil ? RexFocusTracker() : nil
@@ -159,12 +163,11 @@ final class SearchModel: ObservableObject {
     var newSessionHost: RexHost? { currentSession?.host }
     private var isNewSessionHostResolved: Bool { currentSessionID == nil || currentSession != nil }
     var canCreateSession: Bool {
-        isConfigurationReady && !isOpening && !isConnecting && onRetryOpening == nil && isNewSessionHostResolved
+        isConfigurationReady && !isOpening && !isConnecting && openingError == nil && isNewSessionHostResolved
     }
     var panelHeight: CGFloat { PanelLayout.height(resultCount: results.count, hasError: error != nil) }
-    var canRetry: Bool { configurationError == nil }
     var offersNewSession: Bool {
-        isConfigurationReady && !isOpening && !isLoading && !isRemoteLoading && onRetryOpening == nil
+        isConfigurationReady && !isOpening && !isLoading && !isRemoteLoading && openingError == nil
             && isNewSessionHostResolved && results.isEmpty && !query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
     }
     var emptyMessage: String {
@@ -286,7 +289,7 @@ final class SearchModel: ObservableObject {
     func beginOpening() {
         isOpening = true
         isLoading = true
-        error = configurationError ?? keymapError
+        error = persistentError
     }
 
     func prepare(service: ReshService, sessions: [RexSession], recentSessionIDs: [String] = [], rexAppPID: Int32? = nil,
@@ -305,24 +308,23 @@ final class SearchModel: ObservableObject {
         selectFirstResult()
         isOpening = false
         isLoading = loadingTask != nil
-        onRetryOpening = nil
         if isConfigurationReady, configuration.source(scope)?.kind != .sessions { load(keepingSourceEntries: true) }
         watchFocus(updateCurrent: currentSessionID == nil)
     }
 
-    func failOpening(_ error: Error, retry: @escaping () -> Void) {
+    func failOpening(_ error: Error) {
         isOpening = false; isLoading = false
-        self.error = configurationError ?? keymapError ?? error.localizedDescription
-        onRetryOpening = retry
+        openingError = error.localizedDescription
+        self.error = persistentError
     }
 
     func endPresentation() {
         pendingCreation = nil
+        openingError = nil
         query = ""; scope = configuration.initialSource; selection = 0
         isOpening = false; isConnecting = false
         isLoading = loadingTask != nil
-        error = configurationError ?? keymapError
-        onRetryOpening = nil
+        error = persistentError
         showAvailableEntries()
     }
 
@@ -345,17 +347,10 @@ final class SearchModel: ObservableObject {
         keymap = .defaults
         isKeymapReady = false
         isOpening = false
-        onRetryOpening = nil
+        openingError = nil
         query = ""; scope = configuration.initialSource; selection = 0
         isLoading = false; isConnecting = false; error = configurationError
         updateResults()
-    }
-
-    func retry() {
-        if let onRetryOpening { onRetryOpening(); return }
-        guard isConfigurationReady else { return }
-        discoverHosts()
-        load(refreshSessions: true)
     }
 
     private func updateResults() {
@@ -688,16 +683,16 @@ final class SearchModel: ObservableObject {
 
     private func updateRemoteLoading() { isRemoteLoading = hostsTask != nil || !remoteTasks.isEmpty || !pendingHosts.isEmpty }
 
-    private func load(refreshSessions: Bool = false, keepingSourceEntries: Bool = false) {
+    private func load(keepingSourceEntries: Bool = false) {
         guard isConfigurationReady else { return }
         generation += 1
         loadingTask?.cancel()
         if !keepingSourceEntries { localEntriesBySource = [:]; hostSources = [:] }
         let request = generation
-        error = keymapError
+        error = persistentError
         showAvailableEntries()
         loadRemoteSources()
-        if !refreshSessions, let kind = configuration.source(scope)?.kind, kind == .sessions || kind == .agents {
+        if let kind = configuration.source(scope)?.kind, kind == .sessions || kind == .agents {
             isLoading = false; loadingTask = nil
             return
         }
@@ -705,24 +700,6 @@ final class SearchModel: ObservableObject {
         loadingTask = Task {
             defer { if generation == request { isLoading = false; loadingTask = nil } }
             do {
-                if refreshSessions {
-                    let provider = snapshotProvider, rexAppPID = rexAppPID
-                    let target = rexAppPID == nil ? service.target : RexTarget(server: service.target.server)
-                    do {
-                        let snapshot = try await Task.detached { try provider.snapshot(target: target, rexAppPID: rexAppPID) }.value
-                        guard generation == request else { return }
-                        service = service.at(RexTarget(clientID: snapshot.client, server: target.server))
-                        await catalog.refreshState().value
-                        guard generation == request else { return }
-                        sessionRanks = Dictionary(catalog.recentSessionIDs.enumerated().map { ($0.element, $0.offset) }, uniquingKeysWith: min)
-                        sessionSnapshot = ReshService.candidates(from: snapshot.sessions)
-                        reportDiagnostic(nil, source: "connection")
-                    } catch {
-                        guard generation == request else { return }
-                        reportDiagnostic(error, source: "connection")
-                    }
-                    showAvailableEntries()
-                }
                 let loader = SourceLoader(tools: tools, runner: sourceRunner)
                 let source = scope, configuration = configuration
                 let loadTask = Task.detached {
@@ -755,7 +732,7 @@ final class SearchModel: ObservableObject {
     func changeScope(_ scope: SearchScope) {
         guard isConfigurationReady, !isOpening, !isConnecting, self.scope != scope else { return }
         guard visibleSources.contains(where: { $0.id == scope }) else { return }
-        self.scope = scope; selection = 0; error = configurationError ?? keymapError
+        self.scope = scope; selection = 0
         load()
     }
     func cycleSource(_ delta: Int) {
@@ -772,7 +749,7 @@ final class SearchModel: ObservableObject {
     func openSelection() -> Task<Void, Never>? {
         if offersNewSession { return createSession() }
         guard isConfigurationReady, !isOpening, !isConnecting, let candidate = selected else { return nil }
-        isConnecting = true; error = nil
+        isConnecting = true; error = persistentError
         let request = generation, service = service, current = currentSession
         let currentID = currentSessionID, candidates = sessionCandidates
         return Task {
@@ -807,7 +784,7 @@ final class SearchModel: ObservableObject {
     @discardableResult
     func createSession() -> Task<Void, Never>? {
         guard canCreateSession else { return nil }
-        isConnecting = true; error = nil
+        isConnecting = true; error = persistentError
         let name = query.trimmingCharacters(in: .whitespacesAndNewlines)
         let host = newSessionHost
         let request = generation, service = service, current = currentSession
@@ -848,11 +825,11 @@ final class SearchModel: ObservableObject {
                 try await service.perform(invocation, sessionID: sessionID)
                 guard generation == request else { return }
                 reportDiagnostic(nil, source: source)
-                if error == message { error = configurationError ?? keymapError }
+                if error == message { error = persistentError }
             } catch {
                 guard generation == request, !Task.isCancelled else { return }
                 reportDiagnostic(error, source: source)
-                self.error = configurationError ?? keymapError ?? message
+                self.error = persistentError ?? message
             }
         }
     }
@@ -934,7 +911,7 @@ final class SearchModel: ObservableObject {
             guard host == nil else { return }
             keymapError = message
             reportDiagnostic(ReshError(message), source: "keymap")
-            error = configurationError ?? keymapError
+            error = persistentError
         case .success(.clients): watchFocus()
         case let .success(.destroyed(sessionID)):
             removeSession(sessionID, host: host)
@@ -970,7 +947,7 @@ final class SearchModel: ObservableObject {
         let previousError = keymapError
         let diagnostics = keymap.diagnostics(sources: Set(configuration.sources.map(\.id)))
         keymapError = diagnostics.isEmpty ? nil : diagnostics.joined(separator: "\n")
-        if error == nil || error == previousError || keymapError != nil { error = configurationError ?? keymapError }
+        if error == nil || error == previousError || keymapError != nil { error = persistentError }
         reportDiagnostic(keymapError.map { ReshError($0) }, source: "keymap")
     }
 

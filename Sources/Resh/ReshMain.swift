@@ -96,8 +96,7 @@ private final class AppDelegate: NSObject, NSApplicationDelegate {
         }
         do {
             controller = PanelController(service: service, tools: tools,
-                configurationURL: options.config.map { URL(fileURLWithPath: $0) },
-                snapshotProvider: dataConnection)
+                configurationURL: options.config.map { URL(fileURLWithPath: $0) })
             controller?.onDismiss = { [weak self] in
                 guard let self else { return }
                 if self.openingID != nil { self.dataConnection.stop() }
@@ -209,7 +208,7 @@ private final class AppDelegate: NSObject, NSApplicationDelegate {
                 controller.show()
             } catch {
                 guard openingID == id, !controller.model.isConnecting else { return }
-                controller.present(error: error) { [weak self] in _ = self?.open(request) }
+                controller.present(error: error)
             }
         }
         return true
