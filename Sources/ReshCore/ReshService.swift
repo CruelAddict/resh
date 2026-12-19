@@ -17,6 +17,15 @@ public actor ReshService {
         ReshService(client: client.at(target), state: state)
     }
 
+    // Resolving the destination, finding the calling Mac and switching share one deadline.
+    public static var switchDeadline: TimeInterval { ProcessInfo.processInfo.systemUptime + 3 }
+
+    public nonisolated func forSessionSwitch(until deadline: TimeInterval = ReshService.switchDeadline) -> ReshService {
+        var client = client
+        client.switchDeadline = deadline
+        return ReshService(client: client, state: state)
+    }
+
     public nonisolated var target: RexTarget { client.target }
     public nonisolated func hosts() throws -> (hosts: [RexHost], warnings: [String]) {
         let catalog = try RexHostCatalog(client: client).read()
@@ -80,21 +89,6 @@ public actor ReshService {
         }
     }
 
-    public nonisolated func session(_ sessionID: String, candidates: [Candidate] = []) throws -> Candidate {
-        let matches = candidates.filter { $0.sessionID == sessionID }
-        if matches.count == 1 { return matches[0] }
-        guard matches.isEmpty else { throw ReshError("Cannot identify the current Rex session's host.") }
-        if let session = try sessions().first(where: { $0.sessionID == sessionID }) {
-            return Self.candidates(from: [session])[0]
-        }
-        for host in try hosts().hosts {
-            if let session = try? sessions(host: host).first(where: { $0.sessionID == sessionID }) {
-                return Self.candidates(from: [session], host: host)[0]
-            }
-        }
-        throw ReshError("Cannot identify the current Rex session's host.")
-    }
-
     public nonisolated func forgetSession(sessionID: String) {
         state.withState { content in
             content.visits.removeAll { $0.sessionID == sessionID }
@@ -102,34 +96,30 @@ public actor ReshService {
         }
     }
 
-    public func connect(_ path: String, configuration: ReshConfiguration, cwd: String, from current: Candidate? = nil) throws -> (sessionID: String, path: String) {
+    public func connect(_ path: String, configuration: ReshConfiguration, cwd: String, from currentSessionID: String? = nil) throws -> (sessionID: String, path: String) {
         let expanded = (path as NSString).expandingTildeInPath
         let absolute = expanded.hasPrefix("/") ? expanded : URL(fileURLWithPath: cwd).appendingPathComponent(expanded).path
         let directory = PathIdentity.canonical(absolute)
         let project = configuration.projects.first { $0.name == path } ?? configuration.project(at: directory)
         let candidate = project?.candidate ?? Candidate(id: directory, kind: .directory,
             title: directory, path: directory, startupCommand: configuration.defaultStartupCommand)
-        let sessionID = try connect(candidate, from: current)
+        let sessionID = try connect(candidate, from: currentSessionID)
         return (sessionID, project?.path ?? directory)
     }
 
     /// Paths are sent as JSON arguments, never interpolated into a shell command.
     @discardableResult
-    public func connect(_ candidate: Candidate, from current: Candidate? = nil) throws -> String {
+    public func connect(_ candidate: Candidate, from currentSessionID: String? = nil) throws -> String {
         try state.withState { content in
-            let targetClient: String
-            if candidate.sessionID != nil, let knownClient = client.target.clientID { targetClient = knownClient }
-            else { targetClient = try client.resolveClient().id }
-            let sessionID = try open(candidate, clientID: targetClient)
-            SessionState.record(sessionID, from: current?.sessionID, visits: &content.visits)
+            let sessionID = try open(candidate)
+            SessionState.record(sessionID, from: currentSessionID, visits: &content.visits)
             return sessionID
         }
     }
 
     /// A plain session uses Rex's default shell directory, with no folder identity or startup input.
     public func createSession(name: String, host: RexHost? = nil) throws -> String {
-        _ = try client.resolveClient()
-        let dataClient = host.map(client.at) ?? client
+        let dataClient = try client.resolvingApp(on: host)
         let reply = try dataClient.api("session.create", ["label": name, "initial_windows": [[
             "window_label": "Terminal",
             "layout": ["block": ["flavor": "com.superlogical.terminal.shell", "options": [:]]],
@@ -138,82 +128,96 @@ public actor ReshService {
         return try JSONDecoder().decode(Created.self, from: reply).session_id
     }
 
-    private func open(_ candidate: Candidate, clientID targetClient: String) throws -> String {
+    private func open(_ candidate: Candidate) throws -> String {
+        // Existing local sessions can use the picker’s client ID directly.
+        // Resolve the destination before any creation on either host.
+        let destination = candidate.host == nil && candidate.sessionID != nil
+            ? client : try client.resolvingApp(on: candidate.host)
         if let sessionID = candidate.sessionID {
-            try client.select(sessionID, clientID: targetClient, windowID: candidate.windowID)
+            try destination.select(sessionID, windowID: candidate.windowID)
             if let blockID = candidate.blockID {
-                _ = try (candidate.host.map(client.at) ?? client).api("session.focus_block", ["session_id": sessionID, "block_id": blockID])
+                _ = try destination.api("session.focus_block", ["session_id": sessionID, "block_id": blockID])
             }
             return sessionID
         }
         guard let rawPath = candidate.path else { throw ReshError("The selected folder has no path.") }
-        if let host = candidate.host {
-            let remote = client.at(host)
-            let directory = try RexRemote(client: remote).directory(rawPath)
-            return try create(path: directory.path, clientID: targetClient, name: directory.name,
-                              startupCommand: nil, dataClient: remote)
+        if candidate.host != nil {
+            let directory = try RexRemote(client: destination).directory(rawPath)
+            return try create(path: directory.path, name: directory.name, startupCommand: nil, dataClient: destination)
         }
         let path = PathIdentity.canonical(rawPath)
         var isDirectory: ObjCBool = false
         guard FileManager.default.fileExists(atPath: path, isDirectory: &isDirectory), isDirectory.boolValue else {
             throw ReshError("This folder no longer exists: \(path)")
         }
-        let id = try create(path: path, clientID: targetClient,
+        let id = try create(path: path,
             name: candidate.kind == .project ? candidate.title : SessionNamer(runner: client.runner, git: client.tools.git).name(for: path),
-            startupCommand: candidate.startupCommand, dataClient: client)
+            startupCommand: candidate.startupCommand, dataClient: destination)
         if let zoxide = client.tools.zoxide { _ = try? client.runner.run(zoxide, ["add", path], timeout: 3) }
         return id
     }
 
     /// An explicit calling session takes precedence over the last recorded selection.
     @discardableResult
-    public func connectLast(from current: Candidate? = nil) throws -> String? {
+    public func connectLast(from currentSessionID: String? = nil, candidates: [Candidate] = []) throws -> String? {
         try state.withState { content in
-            let clientID = try client.target.clientID ?? client.resolveClient().id
-            let currentID = current?.sessionID ?? content.visits.first?.sessionID
+            let currentID = currentSessionID ?? content.visits.first?.sessionID
             let previous = content.visits.filter { $0.sessionID != currentID }
             var catalog: (hosts: [RexHost], warnings: [String])?, snapshots: [String: [RexSession]] = [:]
             for visit in previous {
-                guard let candidate = try previousSession(visit.sessionID, catalog: &catalog, snapshots: &snapshots) else {
-                    content.visits.removeAll { $0.sessionID == visit.sessionID }
+                switch try previousSession(visit.sessionID, candidates: candidates, catalog: &catalog, snapshots: &snapshots) {
+                case .disconnected:
                     continue
+                case .closed:
+                    content.visits.removeAll { $0.sessionID == visit.sessionID }
+                case .available(let candidate):
+                    let id = try open(candidate)
+                    SessionState.record(id, from: currentSessionID, visits: &content.visits)
+                    return id
                 }
-                let id = try open(candidate, clientID: clientID)
-                SessionState.record(id, from: current?.sessionID, visits: &content.visits)
-                return id
             }
             return nil
         }
     }
 
-    private func previousSession(_ id: String, catalog: inout (hosts: [RexHost], warnings: [String])?,
-                                 snapshots: inout [String: [RexSession]]) throws -> Candidate? {
+    private enum PreviousSession { case available(Candidate), disconnected, closed }
+
+    private func previousSession(_ id: String, candidates: [Candidate], catalog: inout (hosts: [RexHost], warnings: [String])?,
+                                 snapshots: inout [String: [RexSession]]) throws -> PreviousSession {
+        // Check a known remote destination before querying unrelated hosts.
+        let matches = candidates.filter { $0.sessionID == id }
+        if matches.count == 1, let candidate = matches.first, let host = candidate.host {
+            guard target.isConnected(to: host) else { return .disconnected }
+            if snapshots[host.id] == nil { snapshots[host.id] = try? sessions(host: host, timeout: 2) }
+            if snapshots[host.id]?.contains(where: { $0.sessionID == id }) == true { return .available(candidate) }
+        }
         if snapshots[client.target.server] == nil { snapshots[client.target.server] = try sessions() }
         if let session = snapshots[client.target.server]?.first(where: { $0.sessionID == id }) {
-            return Self.candidates(from: [session])[0]
+            return .available(Self.candidates(from: [session])[0])
         }
         if catalog == nil { catalog = try hosts() }
         var unavailable: Error?
+        var skippedHost = false
         for host in catalog?.hosts ?? [] {
+            guard target.isConnected(to: host) else { skippedHost = true; continue }
             do {
                 if snapshots[host.id] == nil { snapshots[host.id] = try sessions(host: host, timeout: 2) }
                 if let session = snapshots[host.id]?.first(where: { $0.sessionID == id }) {
-                    return Self.candidates(from: [session], host: host)[0]
+                    return .available(Self.candidates(from: [session], host: host)[0])
                 }
-            } catch { unavailable = error }
+            } catch { unavailable = host.connectionError(error) }
         }
         if let unavailable { throw unavailable }
         if catalog?.warnings.isEmpty == false {
             throw ReshError("Cannot confirm whether the previous session still exists.\n" + (catalog?.warnings.joined(separator: "\n") ?? ""))
         }
-        return nil
+        return skippedHost ? .disconnected : .closed
     }
 
-    private func create(path: String, clientID: String, name: String, startupCommand: String?,
-                        dataClient: RexClient) throws -> String {
+    private func create(path: String, name: String, startupCommand: String?, dataClient: RexClient) throws -> String {
         let sessions = try dataClient.sessions()
         if let existing = sessions.first(where: { $0.label == name }) {
-            try client.select(existing.sessionID, clientID: clientID)
+            try dataClient.select(existing.sessionID)
             return existing.sessionID
         }
         var options: [String: Any] = ["cwd": path]
@@ -227,7 +231,7 @@ public actor ReshService {
         ]]])
         struct Created: Decodable { let session_id: String }
         let sessionID = try JSONDecoder().decode(Created.self, from: reply).session_id
-        do { try client.select(sessionID, clientID: clientID) }
+        do { try dataClient.select(sessionID) }
         catch {
             throw ReshError("Created ‘\(name)’, but could not switch Rex to it. Retrying will reuse it.\n\(error.localizedDescription)",
                 userMessage: (error as? ReshError)?.userMessage)

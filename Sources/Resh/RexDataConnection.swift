@@ -161,6 +161,7 @@ final class RexDataConnection: RexAPICalling, @unchecked Sendable {
                 var data = try JSONSerialization.data(withJSONObject: arguments)
                 data.append(10)
                 try check(request)
+                guard ProcessInfo.processInfo.systemUptime < deadline else { throw ConnectionTimeout() }
                 let written = try connection.transport.write(data)
                 sent = written > 0
                 guard written == data.count else { throw ClosedConnection() }
@@ -182,12 +183,13 @@ final class RexDataConnection: RexAPICalling, @unchecked Sendable {
                 discard(server: server, request: request)
                 try check(request)
                 if !retryRead {
-                    if sent {
-                        throw ReshError("Rex did not confirm the request. It may have completed; the request was not retried.\n\(error.localizedDescription)",
-                            userMessage: "Rex didn’t confirm the operation. Check Rex before trying again.")
-                    }
-                    if error is ClosedConnection || error is ConnectionTimeout { throw ReshError("Can’t connect to Rex.") }
-                    throw error
+                    let message: String
+                    if error is ConnectionTimeout { message = "Request timed out." }
+                    else if error is ClosedConnection || error is POSIXError {
+                        message = sent ? "Lost connection to Rex." : "Can’t connect to Rex."
+                    } else if sent { message = "Invalid response from Rex." }
+                    else { throw error }
+                    throw ReshError("\(message) \(error.localizedDescription)", userMessage: message)
                 }
                 if error is ConnectionTimeout { throw ReshError("Can’t connect to Rex.") }
                 if error is ClosedConnection {

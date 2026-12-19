@@ -19,7 +19,7 @@ for line in io.lines() do
     if not clients then error(client_err, 0) end
     local selected
     for _, client in ipairs(clients.clients or {}) do
-      if client.info and client.info.platform == "macos" and client.principal then
+      if client.info and client.info.platform == "macos" and client.connection_state ~= "lost" and client.principal then
         if request.client then
           if client.client_id == request.client then selected = client end
         elseif client.principal.pid == request.rex_app_pid then

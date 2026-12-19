@@ -1,4 +1,5 @@
 import AppKit
+import Combine
 import Foundation
 import ReshCore
 import Testing
@@ -118,8 +119,8 @@ extension PickerTests {
             let index = try #require(arguments.firstIndex(of: "--server"))
             let server = arguments[index + 1]
             if arguments.contains("client") {
-                #expect(server == "home")
-                return ["clients": [["client_id": "client:test", "info": ["kind": "app", "platform": "macos"]]]]
+                return ["clients": [["client_id": server == "home" ? "client:test" : "client:remote",
+                    "info": ["kind": "app", "platform": "macos", "label": "Laptop"]]]]
             }
             if arguments.contains("hosts") {
                 return ["hosts": [["host": ["id": "host:build", "label": "build", "endpoints": ["https://build.example"]]]]]
@@ -144,7 +145,9 @@ extension PickerTests {
                 return ["session_id": "new"]
             }
             if arguments.contains("session.select") {
-                #expect(server == "home")
+                #expect(server == (activeHost == "remote" ? "build" : "home"))
+                let client = try #require(arguments.firstIndex(of: "-C"))
+                #expect(arguments[client + 1] == (activeHost == "remote" ? "client:remote" : "client:test"))
                 if refuse {
                     refuse = false
                     throw ReshError("Remote Control disabled", userMessage: "Enable Remote Control")
@@ -158,7 +161,8 @@ extension PickerTests {
         }
         let config = stub.directory.appendingPathComponent("config.toml")
         try "".write(to: config, atomically: true, encoding: .utf8)
-        let service = ReshService(client: RexClient(tools: stub.tools, target: RexTarget(clientID: "client:test", server: "home"), runner: stub),
+        let target = RexTarget(clientID: "client:test", server: "home", remoteHosts: ["build"])
+        let service = ReshService(client: RexClient(tools: stub.tools, target: target, runner: stub),
             stateURL: stub.directory.appendingPathComponent("state.json"))
         let sessions = [RexSession(sessionID: "local", label: "Work")]
         var focus: String?
@@ -192,9 +196,7 @@ extension PickerTests {
         #expect(selected == "new")
         #expect(creations == 1)
         if activeHost != "none" {
-            let created = Candidate(id: Candidate.identity("new", host: expectedHost), kind: .session,
-                title: "Scratch", sessionID: "new", host: expectedHost)
-            #expect(try await service.connectLast(from: created) == activeHost)
+            #expect(try await service.connectLast(from: "new") == activeHost)
             focus = "new"
             let previous = expectedHost == nil ? sessions : [RexSession(sessionID: "remote", label: "Build")]
             model.receive(.success(.sessions(previous + [RexSession(sessionID: "new", label: "Scratch")])), host: expectedHost)
@@ -207,8 +209,8 @@ extension PickerTests {
         let stub = try RexBridgeStub()
         let connection = RexDataConnection(tools: stub.tools, openTransport: { stub.openTransport(server: $0) })
         defer { connection.stop(); connection.waitUntilStopped() }
-        let service = ReshService(client: RexClient(tools: stub.tools,
-            target: RexTarget(clientID: "client:test", server: "home"), runner: stub, apiCaller: connection), stateURL: nil)
+        let target = RexTarget(clientID: "client:test", server: "home", remoteHosts: ["build"])
+        let service = ReshService(client: RexClient(tools: stub.tools, target: target, runner: stub, apiCaller: connection), stateURL: nil)
         for endpoint in ["https://first.example", "https://second.example"] {
             stub.setHosts([RexHost(id: "host:build", label: "build", endpoints: [endpoint])])
             let host = try #require(service.hosts().hosts.first)
@@ -726,6 +728,30 @@ extension PickerTests {
         #expect(selectedService.recentSessionIDs() == ["s"])
     }
 
+    @Test(arguments: [
+        ("client.perform", "Remote Control disabled", "Enable Remote Control in Rex Settings → General → Client Info to switch sessions."),
+        ("client.perform", "unexpected EOF", "Lost connection to Rex."),
+        ("client.perform", "client did not answer (status=504 code=timeout)", "Request timed out."),
+        ("session.create", "server already has its maximum of 64 sessions; destroy one before creating another",
+            "Session limit reached."),
+    ])
+    @MainActor func sessionErrorMessages(_ method: String, _ failure: String, _ message: String) async throws {
+        let stub = try RexBridgeStub()
+        let connection = RexDataConnection(tools: stub.tools, openTransport: {
+            stub.openTransport(server: $0, errors: [method: failure])
+        })
+        defer { connection.stop(); connection.waitUntilStopped() }
+        let service = ReshService(client: RexClient(tools: stub.tools, target: RexTarget(clientID: "client:test", server: "home"),
+            runner: stub, apiCaller: connection), stateURL: nil)
+        let model = SearchModel(service: service, tools: stub.tools, sessions: [RexSession(sessionID: "a", label: "Work")],
+            configurationURL: ConfigurationFile.emptyFixture, readTheme: { _, _ in .fixture })
+        defer { model.clear() }
+        if method == "session.create" { model.query = "Scratch" }
+        await model.openSelection()?.value
+        #expect(model.error == message)
+        #expect(!model.isConnecting && service.recentSessionIDs().isEmpty)
+    }
+
     @Test(arguments: ["edit", "reopen"])
     @MainActor func failedSessionSelection(_ nextAction: String) async throws {
         let stub = try CommandStub { arguments in
@@ -832,6 +858,126 @@ extension PickerTests {
         model.receive(.success(.destroyed("remote")), host: host)
         #expect(model.pinnedSessionIDs.isEmpty)
         #expect(ReshService(client: client, stateURL: stateURL).pinnedSessionIDs().isEmpty)
+    }
+
+    @Test @MainActor func previousSessionAfterRemoteFocus() async throws {
+        let stub = try CommandStub { arguments in
+            if arguments.contains("hosts") {
+                return ["hosts": [["host": ["id": "host:build", "label": "build", "endpoints": ["ssh://build"]]]]]
+            }
+            if arguments.contains("actions") { return ["actions": []] }
+            if arguments.contains("ls") {
+                let id = arguments.contains("home") ? "home" : "work"
+                return ["sessions": [["session_id": id, "label": id.capitalized]]]
+            }
+            if arguments.contains("client") {
+                return ["clients": [["client_id": arguments.contains("home") ? "client:home" : "client:build",
+                    "info": ["kind": "app", "platform": "macos", "label": "Laptop"]]]]
+            }
+            if arguments.contains("session.select") {
+                #expect(arguments.contains("build") && arguments.contains("client:build"))
+                return [:]
+            }
+            throw ReshError("Unexpected command: \(arguments)")
+        }
+        let target = RexTarget(clientID: "client:home", server: "home", remoteHosts: [])
+        let service = ReshService(client: RexClient(tools: stub.tools, target: target, runner: stub), stateURL: nil)
+        var focus = "home"
+        let model = SearchModel(service: service, tools: stub.tools, configurationURL: ConfigurationFile.emptyFixture,
+            readTheme: { _, _ in .fixture }, readFocusedSession: { _ in focus })
+        defer { model.clear() }
+        model.loadInitial()
+        await model.hostsTask?.value
+        let host = try #require(model.hosts.first)
+        model.prepare(service: service, sessions: [RexSession(sessionID: "home", label: "Home")], rexAppPID: 42)
+        model.endPresentation()
+        model.receive(.success(.sessions([RexSession(sessionID: "work", label: "Work")])), host: host)
+        focus = "work"
+        model.refreshFocus()
+        try await waitForValue(model.catalog.$recentSessionIDs) { $0.first == "work" }
+        focus = "home"
+        model.refreshFocus()
+        try await waitForValue(model.catalog.$recentSessionIDs) { $0 == ["home", "work"] }
+
+        model.prepare(service: service, sessions: [RexSession(sessionID: "home", label: "Home")], currentSessionID: focus)
+        model.openPreviousSession()
+        try await waitForValue(model.$isConnecting) { !$0 }
+        #expect(model.error == nil && model.currentCandidateID == "home")
+        model.endPresentation()
+
+        let last = LauncherRequest(operation: "last", client: target.clientID, currentSessionID: focus, remoteHosts: [])
+        let cold = LauncherCommands(service: service, configuration: .defaults)
+        #expect(try await cold.run(last).isEmpty)
+        #expect(service.recentSessionIDs() == ["home", "work"])
+        let commands = LauncherCommands(service: service, configuration: .defaults, sessions: model.catalogSessions)
+        var reconnected = last
+        reconnected.remoteHosts = ["build"]
+        #expect(try await commands.run(reconnected)["session_id"] as? String == "work")
+    }
+
+    @Test(arguments: ["Enter", "⌘L"])
+    @MainActor func switchFromUnavailableHost(_ action: String) async throws {
+        let stub = try CommandStub { arguments in
+            if arguments.contains("home"), arguments.contains("ls") {
+                return ["sessions": [["session_id": "local", "label": "Local"]]]
+            }
+            if arguments.contains("session.select") { return [:] }
+            throw ReshError("Host unavailable")
+        }
+        let target = RexTarget(clientID: "client:home", server: "home", remoteHosts: ["build"])
+        let service = ReshService(client: RexClient(tools: stub.tools, target: target, runner: stub), stateURL: nil)
+        if action == "Enter" {
+            let model = SearchModel(service: service, tools: stub.tools, configurationURL: ConfigurationFile.emptyFixture,
+                readTheme: { _, _ in .fixture }, readFocusedSession: { _ in nil })
+            defer { model.clear() }
+            model.prepare(service: service, sessions: [RexSession(sessionID: "local", label: "Local")], currentSessionID: "remote")
+            await model.openSelection()?.value
+        } else {
+            await service.recordVisit(sessionID: "local", observedAt: .now, initial: true)
+            let commands = LauncherCommands(service: service, configuration: .defaults)
+            let request = LauncherRequest(operation: "last", client: target.clientID, currentSessionID: "remote", remoteHosts: target.remoteHosts)
+            #expect(try await commands.run(request)["session_id"] as? String == "local")
+        }
+        #expect(service.recentSessionIDs() == ["local", "remote"])
+    }
+
+    @Test @MainActor func pickerFollowsTheCallingAppsConnections() async throws {
+        let stub = try CommandStub { arguments in
+            if arguments.contains("hosts") {
+                return ["hosts": ["build", "alias"].map { ["host": ["label": $0, "endpoints": ["ssh://build"]]] }]
+            }
+            return ["actions": []]
+        }
+        let target = RexTarget(clientID: "client:local", remoteHosts: ["alias"])
+        let service = ReshService(client: RexClient(tools: stub.tools, target: target, runner: stub), stateURL: nil)
+        let model = SearchModel(service: service, tools: stub.tools, configurationURL: ConfigurationFile.emptyFixture,
+            readTheme: { _, _ in .fixture }, readFocusedSession: { _ in nil })
+        defer { model.clear() }
+        model.loadInitial()
+        await model.hostsTask?.value
+        let host = try #require(model.hosts.first)
+        let local = [RexSession(sessionID: "local", label: "Local")]
+        model.receive(.success(.sessions(local)))
+        model.receive(.success(.sessions([RexSession(sessionID: "work", label: "Work")])), host: host)
+        try await waitForValue(model.$isRemoteLoading) { !$0 }
+        model.configure(target: RexTarget(clientID: target.clientID, remoteHosts: []))
+        #expect(model.results.map(\.sessionID) == ["local"])
+        model.endPresentation()
+
+        let loading = Publishers.Merge3(model.$isLoading, model.$isRemoteLoading, model.$isConnecting).sink { #expect(!$0) }
+        defer { loading.cancel() }
+        model.configure(target: target)
+        model.prepare(service: service, sessions: local, currentSessionID: "local")
+        #expect(model.results.map(\.sessionID) == ["local", "work"])
+        #expect(model.selected?.sessionID == "work")
+        model.togglePin()
+        model.receive(.success(.clients([])), host: host)
+        #expect(model.results.map(\.sessionID) == ["local"])
+        #expect(model.pinnedSessionIDs == ["work"])
+        model.endPresentation()
+        model.configure(target: target)
+        model.prepare(service: service, sessions: local, currentSessionID: "local")
+        #expect(model.results.map(\.sessionID) == ["work", "local"])
     }
 
     @Test @MainActor func hostUpdatesPreserveSelection() async throws {

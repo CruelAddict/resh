@@ -121,6 +121,12 @@ struct FuzzyTests {
 
 private final class FakeRunner: CommandRunning, @unchecked Sendable {
     typealias Session = (id: String, label: String, path: String)
+    struct App {
+        let id: String
+        var state = "connected"
+        var label = "Laptop"
+        var version = "1.0"
+    }
     private let lock = NSLock()
     var sessions: [Session] = []
     var serverSessions: [String: [Session]] = [:]
@@ -133,9 +139,11 @@ private final class FakeRunner: CommandRunning, @unchecked Sendable {
     var startupInputs: [String] = []
     var selections: [String] = []
     var selectionServers: [String] = []
+    var selectionClients: [String] = []
     var rejectSelection = false
     var unavailableServers = Set<String>()
-    var clientIDs = ["client:test"]
+    var localApps = [App(id: "client:test")]
+    var remoteApps = [App(id: "client:remote")]
     var calls: [(String, [String])] = []
     func run(_ executable: String, _ arguments: [String], timeout: TimeInterval, directory: String?) throws -> CommandResult {
         lock.lock(); defer { lock.unlock() }
@@ -160,8 +168,8 @@ private final class FakeRunner: CommandRunning, @unchecked Sendable {
             if args["fn"] == "resolve" { return try json(["results": ["path": args["path"]!]]) }
             return try json(["results": sourcePaths])
         }
+        if unavailableServers.contains(server) { return CommandResult(status: 1, stderr: Data("Connection timed out".utf8)) }
         if arguments.contains("ls") {
-            if unavailableServers.contains(server) { return CommandResult(status: 1, stderr: Data("Connection timed out".utf8)) }
             return try json(["sessions": (serverSessions[server] ?? sessions).map { ["session_id": $0.id, "label": $0.label] }])
         }
         if let index = arguments.firstIndex(of: "kill") {
@@ -171,14 +179,16 @@ private final class FakeRunner: CommandRunning, @unchecked Sendable {
             return try json([:])
         }
         if arguments.contains("client") && arguments.contains("list") {
-            return try json(["clients": clientIDs.map { ["client_id": $0, "info": ["kind": "app", "platform": "macos"]] }])
+            let apps = server == "test" ? localApps : remoteApps
+            return try json(["clients": apps.map { ["client_id": $0.id, "connection_state": $0.state,
+                "info": ["kind": "app", "platform": "macos", "label": $0.label, "version": $0.version]] }])
         }
         if arguments.contains("session.create") {
             let object = try JSONSerialization.jsonObject(with: Data(arguments.last!.utf8)) as! [String: Any]
             let windows = object["initial_windows"] as! [[String: Any]]
             let block = (windows[0]["layout"] as! [String: Any])["block"] as! [String: Any]
             let options = block["options"] as! [String: Any]
-            let path = options["cwd"] as! String
+            let path = options["cwd"] as? String ?? ""
             if let input = options["initial_input"] as? String { startupInputs.append(input) }
             creations += 1
             let id = "session:\(creations)"
@@ -191,6 +201,7 @@ private final class FakeRunner: CommandRunning, @unchecked Sendable {
             let args = try JSONSerialization.jsonObject(with: Data(arguments[arguments.firstIndex(of: "--args")! + 1].utf8)) as! [String: String]
             selections.append(args["session_id"]!)
             selectionServers.append(server)
+            selectionClients.append(arguments[arguments.firstIndex(of: "-C")! + 1])
             return try json([:])
         }
         return CommandResult(stdout: Data())
@@ -199,9 +210,11 @@ private final class FakeRunner: CommandRunning, @unchecked Sendable {
 
 @Suite("Safe Rex session creation")
 struct ServiceTests {
-    private func service(_ runner: FakeRunner, _ temporary: TemporaryDirectory, clientID: String = "client:test") -> ReshService {
+    private func service(_ runner: FakeRunner, _ temporary: TemporaryDirectory, clientID: String = "client:test",
+                         remoteHosts: Set<String> = []) -> ReshService {
         let tools = Tools(rex: "/fake/rex", zoxide: nil, fd: nil, rexApp: "/fake/Rex.app")
-        return ReshService(client: RexClient(tools: tools, target: RexTarget(clientID: clientID, server: "test"), runner: runner),
+        let target = RexTarget(clientID: clientID, server: "test", remoteHosts: remoteHosts)
+        return ReshService(client: RexClient(tools: tools, target: target, runner: runner),
                            stateURL: temporary.url.appendingPathComponent("state.json"))
     }
     @Test func repeatSelectionReusesSessionEvenAfterCd() async throws {
@@ -289,7 +302,7 @@ struct ServiceTests {
         let temporary = try TemporaryDirectory(), runner = FakeRunner()
         let host = RexHost(id: "host:build", label: "build", endpoints: ["https://build.example"])
         runner.serverSessions[host.server] = []
-        let service = service(runner, temporary)
+        let service = service(runner, temporary, remoteHosts: ["build"])
         let path = "/srv/project; 'quoted'"
         runner.sessions = [("session:local", "project", path)]
         let candidate = Candidate(id: "remote", kind: .directory, title: "project", path: path, host: host)
@@ -297,7 +310,8 @@ struct ServiceTests {
         #expect(try await service.connect(candidate) == first)
         #expect(runner.sessions.map(\.id) == ["session:local"])
         #expect(runner.serverSessions[host.server]?.map(\.path) == [path])
-        #expect(runner.creations == 1 && runner.selectionServers == ["test", "test"])
+        #expect(runner.creations == 1 && runner.selectionServers == ["build", "build"])
+        #expect(runner.selectionClients == ["client:remote", "client:remote"])
         #expect(runner.startupInputs.isEmpty)
         _ = try await service.delete(sessionID: first, host: host)
         #expect(runner.serverSessions[host.server]?.isEmpty == true)
@@ -308,11 +322,12 @@ struct ServiceTests {
     func agentNavigationTargetsThePane(_ remote: Bool) async throws {
         let temporary = try TemporaryDirectory(), runner = FakeRunner()
         let host = remote ? RexHost(id: "host:build", label: "build", endpoints: ["https://build.example"]) : nil
-        let service = service(runner, temporary)
+        let service = service(runner, temporary, remoteHosts: ["build"])
         let candidate = Candidate(id: RexAgent.identity(sessionID: "work", blockID: "pane", host: host),
             kind: .agent, title: "Work / OC | Task", sessionID: "work", host: host, blockID: "pane", windowID: "tab")
-        #expect(try await service.connect(candidate, from: session("previous")) == "work")
-        #expect(runner.selections == ["work"] && runner.selectionServers == ["test"])
+        #expect(try await service.connect(candidate, from: "previous") == "work")
+        #expect(runner.selections == ["work"] && runner.selectionServers == [host?.server ?? "test"])
+        #expect(runner.selectionClients == [remote ? "client:remote" : "client:test"])
         let selection = try #require(runner.calls.first { $0.1.contains("session.select") }?.1)
         let argsIndex = try #require(selection.firstIndex(of: "--args"))
         let args = try JSONDecoder().decode([String: String].self, from: Data(selection[argsIndex + 1].utf8))
@@ -339,8 +354,8 @@ struct ServiceTests {
         let first = service(runner, temporary)
         first.togglePin(sessionID: "a")
         first.togglePin(sessionID: "b")
-        try await first.connect(session("b"), from: session("a"))
-        try await first.connect(session("b"), from: session("b"))
+        try await first.connect(session("b"), from: "a")
+        try await first.connect(session("b"), from: "b")
         let reopened = first.at(first.target)
         #expect(reopened.recentSessionIDs() == ["b", "a"])
         #expect(reopened.pinnedSessionIDs() == ["a", "b"])
@@ -354,7 +369,7 @@ struct ServiceTests {
         restarted.togglePin(sessionID: "a")
         await restarted.recordVisit(sessionID: "a", observedAt: .now, initial: true)
         #expect(restarted.recentSessionIDs() == ["a", "b"])
-        #expect(try await restarted.connectLast(from: session("a")) == "b")
+        #expect(try await restarted.connectLast(from: "a") == "b")
         let saved = service(runner, temporary)
         #expect(saved.recentSessionIDs() == ["b", "a"])
         #expect(saved.pinnedSessionIDs() == ["b", "a"])
@@ -368,8 +383,8 @@ struct ServiceTests {
         try await service.connect(session("a"))
         try await service.connect(session("b"))
         runner.rejectSelection = true
-        await #expect(throws: ReshError.self) { try await service.connect(session("c"), from: session("a")) }
-        await #expect(throws: ReshError.self) { try await service.connectLast(from: session("c")) }
+        await #expect(throws: ReshError.self) { try await service.connect(session("c"), from: "a") }
+        await #expect(throws: ReshError.self) { try await service.connectLast(from: "c") }
         #expect(service.recentSessionIDs() == ["b", "a"])
         #expect(self.service(runner, temporary).recentSessionIDs() == ["b", "a"])
         runner.rejectSelection = false
@@ -381,7 +396,7 @@ struct ServiceTests {
         let temporary = try TemporaryDirectory(), runner = FakeRunner()
         let service = service(runner, temporary)
         let observedAt = ContinuousClock.now
-        try await service.connect(session("b"), from: session("a"))
+        try await service.connect(session("b"), from: "a")
         await service.recordVisit(sessionID: "a", observedAt: observedAt, initial: initial)
         #expect(service.recentSessionIDs() == ["b", "a"])
     }
@@ -411,10 +426,10 @@ struct ServiceTests {
         let temporary = try TemporaryDirectory(), runner = FakeRunner()
         runner.sessions = [("a", "A", "/a"), ("b", "B", "/b"), ("c", "C", "/c")]
         let service = service(runner, temporary)
-        try await service.connect(session("b"), from: session("a"))
+        try await service.connect(session("b"), from: "a")
         let previous = current == "b" ? "a" : "b"
-        #expect(try await service.connectLast(from: session(current)) == previous)
-        #expect(try await service.connectLast(from: session(previous)) == current)
+        #expect(try await service.connectLast(from: current) == previous)
+        #expect(try await service.connectLast(from: previous) == current)
         #expect(runner.selections.suffix(2) == [previous, current])
     }
 
@@ -429,13 +444,28 @@ struct ServiceTests {
         #expect(try await service.connectLast() == "c")
         try await service.delete(sessionID: "c")
         #expect(service.recentSessionIDs() == ["a"])
-        #expect(try await service.connectLast(from: session("d")) == "a")
-        #expect(try await service.connectLast(from: session("a")) == "d")
+        #expect(try await service.connectLast(from: "d") == "a")
+        #expect(try await service.connectLast(from: "a") == "d")
+    }
+
+    @Test(arguments: [false, true])
+    func previousSessionSkipsDisconnectedHosts(cached: Bool) async throws {
+        let temporary = try TemporaryDirectory(), runner = FakeRunner()
+        let host = RexHost(id: "host:build", label: "build", endpoints: ["ssh://build"])
+        runner.catalogHosts = [host]
+        runner.sessions = [("a", "A", "/a"), ("b", "B", "/b")]
+        runner.serverSessions[host.server] = [("remote", "Remote", "/remote")]
+        let service = service(runner, temporary)
+        for id in ["a", "remote", "b"] { await service.recordVisit(sessionID: id, observedAt: .now, initial: false) }
+        let candidates = cached ? [session("remote", host: host)] : []
+        #expect(try await service.connectLast(from: "b", candidates: candidates) == "a")
+        #expect(service.recentSessionIDs() == ["a", "b", "remote"])
+        #expect(try await service.connectLast(from: "a", candidates: candidates) == "b")
     }
 
     @Test func clientsShareHistoryAndSwitchIndependently() async throws {
         let temporary = try TemporaryDirectory(), runner = FakeRunner()
-        runner.clientIDs = ["client:test", "client:other"]
+        runner.localApps.append(.init(id: "client:other"))
         runner.sessions = [("a", "A", "/a"), ("b", "B", "/b"), ("c", "C", "/c")]
         let first = service(runner, temporary)
         let other = first.at(RexTarget(clientID: "client:other", server: "test"))
@@ -444,10 +474,10 @@ struct ServiceTests {
         try await first.connect(session("c"))
         #expect(first.recentSessionIDs() == ["c", "b", "a"])
         #expect(other.recentSessionIDs() == first.recentSessionIDs())
-        #expect(try await other.connectLast(from: session("b")) == "c")
+        #expect(try await other.connectLast(from: "b") == "c")
         let selection = try #require(runner.calls.last { $0.1.contains("session.select") }?.1)
         #expect(selection[selection.firstIndex(of: "-C")! + 1] == "client:other")
-        #expect(try await first.connectLast(from: session("a")) == "c")
+        #expect(try await first.connectLast(from: "a") == "c")
     }
 
     @Test func previousSessionResolvesLocalAndRemoteSessions() async throws {
@@ -456,39 +486,79 @@ struct ServiceTests {
         runner.catalogHosts = [host]
         runner.sessions = [("local", "Session", "/local")]
         runner.serverSessions[host.server] = [("remote", "Session", "/remote")]
-        let service = service(runner, temporary)
+        let service = service(runner, temporary, remoteHosts: ["build"])
         try await service.connect(session("local"))
         try await service.connect(session("remote", host: host))
         #expect(service.recentSessionIDs() == ["remote", "local"])
         try await service.connectLast()
         #expect(service.recentSessionIDs() == ["local", "remote"])
+        runner.remoteApps = [.init(id: "client:remote", state: "lost"), .init(id: "client:second")]
         try await service.connectLast()
         #expect(service.recentSessionIDs() == ["remote", "local"])
-        #expect(runner.selectionServers == ["test", "test", "test", "test"])
+        #expect(runner.selectionServers == ["test", "build", "test", "build"])
+        #expect(runner.selectionClients == ["client:test", "client:remote", "client:test", "client:second"])
     }
 
-    @Test(arguments: ["sessions", "catalog"])
+    @Test func remoteSelectionFollowsTheCallingMac() async throws {
+        let temporary = try TemporaryDirectory(), runner = FakeRunner()
+        let host = RexHost(id: "host:build", label: "build", endpoints: ["ssh://build"])
+        runner.localApps.insert(.init(id: "client:other", label: "Desktop"), at: 0)
+        runner.remoteApps.insert(.init(id: "client:desktop", label: "Desktop"), at: 0)
+        let service = service(runner, temporary, remoteHosts: ["build"])
+        try await service.connect(session("work", host: host))
+        #expect(runner.selectionClients == ["client:remote"])
+    }
+
+    @Test(arguments: ["host not connected", "disconnected", "unreachable", "shared label", "different versions", "other Mac"])
+    func unavailableRemoteApp(_ scenario: String) async throws {
+        let temporary = try TemporaryDirectory(), runner = FakeRunner()
+        let host = RexHost(id: "host:build", label: "build", endpoints: ["ssh://build"])
+        let message: String
+        switch scenario {
+        case "host not connected", "disconnected", "unreachable":
+            if scenario == "disconnected" { runner.remoteApps[0].state = "lost" }
+            if scenario == "unreachable" { runner.unavailableServers.insert(host.server) }
+            message = "Host ‘build’ is unreachable."
+        default:
+            if scenario == "other Mac" { runner.remoteApps[0].state = "lost" }
+            runner.remoteApps.append(.init(id: "client:other", label: scenario == "other Mac" ? "Desktop" : "Laptop",
+                version: scenario == "different versions" ? "1.1" : "1.0"))
+            message = "Can’t identify this Mac on ‘build’. Set a unique Label in Rex Settings → General → Client Info."
+        }
+        let service = service(runner, temporary, remoteHosts: scenario == "host not connected" ? [] : ["build"])
+        let selection = await #expect(throws: ReshError.self) { try await service.connect(session("remote", host: host)) }
+        let creation = await #expect(throws: ReshError.self) { try await service.createSession(name: "Work", host: host) }
+        #expect(selection?.userMessage == message)
+        #expect(creation?.userMessage == message)
+        #expect(runner.selections.isEmpty && runner.creations == 0)
+        #expect(service.recentSessionIDs().isEmpty)
+    }
+
+    @Test(arguments: ["sessions", "catalog", "timeout"])
     func unavailablePreviousSessionKeepsHistory(_ failure: String) async throws {
         let temporary = try TemporaryDirectory(), runner = FakeRunner()
         let host = RexHost(id: "host:build", label: "build", endpoints: ["https://build.example"])
         runner.catalogHosts = [host]
         runner.sessions = [("local", "Local", "/local")]
         runner.serverSessions[host.server] = [("remote", "Remote", "/remote")]
-        let service = service(runner, temporary)
-        let remote = try service.session("remote")
-        try await service.connect(session("local"), from: remote)
+        let service = service(runner, temporary, remoteHosts: ["build"])
+        try await service.connect(session("local"), from: "remote")
+        var attempt = service
         if failure == "sessions" { runner.unavailableServers.insert(host.server) }
-        else { runner.catalogHosts = []; runner.catalogWarnings = ["Home is unavailable"] }
-        await #expect(throws: ReshError.self) { try await service.connectLast(from: session("local")) }
+        if failure == "catalog" { runner.catalogHosts = []; runner.catalogWarnings = ["Home is unavailable"] }
+        if failure == "timeout" { attempt = service.forSessionSwitch(until: ProcessInfo.processInfo.systemUptime) }
+        let error = await #expect(throws: ReshError.self) { try await attempt.connectLast(from: "local") }
+        if failure == "sessions" { #expect(error?.userMessage == "Host ‘build’ is unreachable.") }
+        if failure == "timeout" { #expect(error?.userMessage == "Request timed out.") }
         #expect(service.recentSessionIDs() == ["local", "remote"])
         #expect(runner.selections == ["local"])
         runner.unavailableServers = []; runner.catalogHosts = [host]; runner.catalogWarnings = []
-        #expect(try await service.connectLast(from: session("local")) == "remote")
+        #expect(try await service.connectLast(from: "local") == "remote")
         let alias = RexHost(id: "host:alias", label: "alias", endpoints: host.endpoints)
         runner.catalogHosts = [alias, host]
         runner.serverSessions[alias.server] = runner.serverSessions[host.server]
-        #expect(try await service.connectLast(from: session("remote", host: alias)) == "local")
-        #expect(try await service.connectLast(from: session("local")) == "remote")
+        #expect(try await service.connectLast(from: "remote") == "local")
+        #expect(try await service.connectLast(from: "local") == "remote")
         #expect(service.recentSessionIDs() == ["remote", "local"])
     }
 }
@@ -510,7 +580,7 @@ struct RemoteSourceTests {
         runner.catalogHosts = [first, RexHost(id: "host:alias", label: "alias", endpoints: first.endpoints)]
         runner.catalogWarnings = ["Home is unavailable; using saved hosts"]
         let catalog = try RexHostCatalog(client: remote(runner).client).read()
-        #expect(catalog.hosts == [first])
+        #expect(catalog.hosts.map(\.label) == ["build"])
         #expect(catalog.warnings == runner.catalogWarnings)
     }
     @Test func capabilityVersions() throws {

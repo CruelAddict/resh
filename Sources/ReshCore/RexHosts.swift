@@ -5,21 +5,30 @@ public struct RexHost: Codable, Hashable, Sendable, Identifiable {
     public let id: String
     public let label: String
     public let endpoints: [String]
+    public fileprivate(set) var labels: Set<String>
+    private enum CodingKeys: String, CodingKey { case id, label, endpoints }
 
     public init(id: String, label: String, endpoints: [String]) {
         self.id = id; self.label = label; self.endpoints = endpoints
+        labels = [label]
     }
 
     public init(from decoder: Decoder) throws {
         let values = try decoder.container(keyedBy: CodingKeys.self)
-        label = try values.decode(String.self, forKey: .label)
-        endpoints = try values.decode([String].self, forKey: .endpoints)
-        id = try values.decodeIfPresent(String.self, forKey: .id) ?? "host:" + label
+        let label = try values.decode(String.self, forKey: .label)
+        let endpoints = try values.decode([String].self, forKey: .endpoints)
+        let id = try values.decodeIfPresent(String.self, forKey: .id) ?? "host:" + label
         guard !label.isEmpty, !endpoints.isEmpty else { throw ReshError("Rex returned an invalid host.") }
+        self.init(id: id, label: label, endpoints: endpoints)
     }
 
     // Let the supported CLI resolve the saved label, including endpoint failover.
     public var server: String { label }
+
+    func connectionError(_ error: Error? = nil) -> ReshError {
+        let message = "Host ‘\(label)’ is unreachable."
+        return ReshError(error?.localizedDescription ?? message, userMessage: message)
+    }
 }
 
 public struct RexHostCatalog: Sendable {
@@ -30,11 +39,14 @@ public struct RexHostCatalog: Sendable {
         struct Entry: Decodable { let host: RexHost }
         struct Reply: Decodable { let hosts: [Entry]; let warnings: [String]? }
         let reply = try JSONDecoder().decode(Reply.self, from: client.command(["hosts", "--json"], timeout: 2))
-        var seen = Set<String>(), endpoints = Set<String>()
-        let hosts = reply.hosts.map(\.host).filter { host in
-            guard seen.insert(host.id).inserted, endpoints.isDisjoint(with: host.endpoints) else { return false }
-            endpoints.formUnion(host.endpoints)
-            return true
+        var seen = Set<String>(), byEndpoint = [String: Int](), hosts = [RexHost]()
+        for host in reply.hosts.map(\.host) where seen.insert(host.id).inserted {
+            if let index = host.endpoints.compactMap({ byEndpoint[$0] }).first {
+                hosts[index].labels.insert(host.label)
+            } else {
+                for endpoint in host.endpoints { byEndpoint[endpoint] = hosts.count }
+                hosts.append(host)
+            }
         }
         return (hosts, reply.warnings ?? [])
     }
