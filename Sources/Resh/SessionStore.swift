@@ -45,7 +45,7 @@ final class SessionStore {
                     self.sessions = sessions; isConnected = true
                 case let .success(.destroyed(sessionID)):
                     sessions?.removeAll { $0.sessionID == sessionID }
-                case let .success(.clients(clients)): self.clients = clients
+                case let .success(.clients(clients)): self.clients = clients.filter { $0.rexAppPID != nil }
                 case .success(.reconnecting): isConnected = false
                 case .failure: isConnected = false; running = false
                 default: break
@@ -71,8 +71,8 @@ final class SessionStore {
             if let clientID { return $0.client == clientID }
             return rexAppPID != nil && $0.rexAppPID == rexAppPID
         }
-        guard let selected else { return nil }
-        return RexSnapshot(client: selected.client, rexAppPID: selected.rexAppPID, sessions: sessions)
+        guard let selected, let pid = selected.rexAppPID else { return nil }
+        return RexSnapshot(client: selected.client, rexAppPID: pid, sessions: sessions)
     }
 
     func updateHosts(_ hosts: [RexHost]) {

@@ -8,6 +8,7 @@ private enum ServiceOperation: String { case start, stop, restart, status }
 private struct Options {
     var client: String?
     var currentSessionID: String?
+    var remoteHosts = Set<String>()
     var server: String?
     var connect: String?
     var last = false
@@ -47,6 +48,7 @@ private struct Options {
             switch argument {
             case "--client": client = try value()
             case "--current-session": currentSessionID = try value()
+            case "--remote-host": remoteHosts.insert(try value())
             case "--server": server = try value()
             case "--connect": connect = try value()
             case "--last": last = true
@@ -96,8 +98,7 @@ private final class AppDelegate: NSObject, NSApplicationDelegate {
         }
         do {
             controller = PanelController(service: service, tools: tools,
-                configurationURL: options.config.map { URL(fileURLWithPath: $0) },
-                snapshotProvider: dataConnection)
+                configurationURL: options.config.map { URL(fileURLWithPath: $0) })
             controller?.onDismiss = { [weak self] in
                 guard let self else { return }
                 if self.openingID != nil { self.dataConnection.stop() }
@@ -172,7 +173,7 @@ private final class AppDelegate: NSObject, NSApplicationDelegate {
         DebugLog.shared.setEnabled(request.debug ?? options.debug)
         DebugLog.shared.record("Opening panel", source: "panel")
         let started = ProcessInfo.processInfo.systemUptime
-        let target = RexTarget(clientID: request.client, server: request.server)
+        let target = RexTarget(clientID: request.client, server: request.server, remoteHosts: request.remoteHosts ?? [])
         let frontmost = NSWorkspace.shared.frontmostApplication
         let rexAppPID = target.clientID == nil && frontmost?.bundleIdentifier == RexAppMonitor.bundleIdentifier
             ? frontmost?.processIdentifier : nil
@@ -181,7 +182,8 @@ private final class AppDelegate: NSObject, NSApplicationDelegate {
         controller.model.startBackground()
         dataConnection.prepare(server: target.server)
         if let snapshot = controller.model.catalog.snapshot(clientID: target.clientID, rexAppPID: rexAppPID) {
-            let selected = RexTarget(clientID: snapshot.client, server: target.server)
+            var selected = target
+            selected.clientID = snapshot.client
             let service = service.at(selected)
             controller.prepare(service: service, snapshot: snapshot,
                 recentSessionIDs: controller.model.catalog.recentSessionIDs, currentSessionID: currentSessionID)
@@ -201,7 +203,8 @@ private final class AppDelegate: NSObject, NSApplicationDelegate {
                 let fetched = try await Task.detached { try connection.snapshot(target: target, rexAppPID: rexAppPID) }.value
                 guard openingID == id, !controller.model.isConnecting else { return }
                 let snapshot = controller.model.catalog.snapshot(clientID: target.clientID, rexAppPID: rexAppPID) ?? fetched
-                let selected = RexTarget(clientID: snapshot.client, server: target.server)
+                var selected = controller.model.service.target
+                selected.clientID = snapshot.client
                 let service = service.at(selected)
                 controller.prepare(service: service, snapshot: snapshot,
                     recentSessionIDs: controller.model.catalog.recentSessionIDs, currentSessionID: currentSessionID)
@@ -209,7 +212,7 @@ private final class AppDelegate: NSObject, NSApplicationDelegate {
                 controller.show()
             } catch {
                 guard openingID == id, !controller.model.isConnecting else { return }
-                controller.present(error: error) { [weak self] in _ = self?.open(request) }
+                controller.present(error: error)
             }
         }
         return true
@@ -259,13 +262,16 @@ private final class AppDelegate: NSObject, NSApplicationDelegate {
                     if clients.count == 1 { command.currentSessionID = controller.model.focusedSessionID(rexAppPID: clients[0].rexAppPID) }
                 }
                 let commands = LauncherCommands(service: service, configuration: controller.model.configuration,
-                    sessions: sameServer ? controller.model.sessionCandidates : [])
+                    sessions: sameServer ? controller.model.catalogSessions : [])
                 let result = try await commands.run(command)
                 controller.model.catalog.refreshState()
                 if result["session_id"] != nil, controller.panel.isVisible { controller.dismiss(focusRex: false) }
                 return result
             } catch {
                 DebugLog.shared.record(error, source: "command:\(request.operation)")
+                if request.operation == "last" {
+                    return ["error": (error as? ReshError)?.userMessage ?? "Couldn’t switch to the previous session."]
+                }
                 return ["error": error.localizedDescription]
             }
         }
@@ -380,15 +386,16 @@ struct ReshMain {
             }
             if let path = options.name { print(SessionNamer().name(for: path)); return }
             if !options.serve, !options.diagnose {
-                var request = LauncherRequest(client: options.client, server: options.server, config: configURL?.path,
-                    debug: options.debug ? true : nil)
-                request.currentSessionID = options.currentSessionID
+                var request = LauncherRequest(client: options.client, currentSessionID: options.currentSessionID,
+                    remoteHosts: options.remoteHosts, server: options.server, config: configURL?.path, debug: options.debug ? true : nil)
                 if let action = options.action {
                     request.operation = "action"
                     request.action = KeyInvocation(action: action, args: options.actionArguments)
                 }
-                if options.last { request.operation = "last" }
-                else if let path = options.connect {
+                if options.last {
+                    request.operation = "last"
+                    request.switchDeadline = ReshService.switchDeadline
+                } else if let path = options.connect {
                     request.operation = "connect"
                     request.path = path
                     request.cwd = FileManager.default.currentDirectoryPath

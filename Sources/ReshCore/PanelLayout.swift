@@ -11,8 +11,11 @@ public enum PanelLayout {
     public static let sourcesSpacing: CGFloat = 5
     public static let controlCornerRadius: CGFloat = 12
     public static let sourcesTop = outerPadding + searchHeight + sectionGap
-    public static let listTop = sourcesTop + sourcesHeight + sectionGap
     public static let maximumVisibleRows = 12
+
+    public static func listTop(hasError: Bool) -> CGFloat {
+        sourcesTop + sourcesHeight + sectionGap + (hasError ? rowHeight : 0)
+    }
 
     public static func titleInset(shortcutWidth: CGFloat) -> CGFloat {
         8 + shortcutWidth + 6
@@ -21,7 +24,7 @@ public enum PanelLayout {
         CGFloat(min(maximumVisibleRows, max(1, resultCount))) * rowHeight
     }
     public static func height(resultCount: Int, hasError: Bool = false) -> CGFloat {
-        listTop + listHeight(resultCount: resultCount) + outerPadding + (hasError ? 44 : 0)
+        listTop(hasError: hasError) + listHeight(resultCount: resultCount) + outerPadding
     }
 }
 

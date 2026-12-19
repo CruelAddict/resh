@@ -62,22 +62,6 @@ extension KeyboardLayouts {
     ].map { ($0 + $0.uppercased()).map(String.init) })
 }
 
-final class SnapshotStub: RexSnapshotProviding, @unchecked Sendable {
-    private let lock = NSLock()
-    private var responses: [Result<RexSnapshot, Error>]
-    private var count = 0
-    var calls: Int { lock.lock(); defer { lock.unlock() }; return count }
-
-    init(_ responses: [Result<RexSnapshot, Error>]) { self.responses = responses }
-
-    func snapshot(target: RexTarget, rexAppPID: Int32?) throws -> RexSnapshot {
-        lock.lock(); defer { lock.unlock() }
-        count += 1
-        guard !responses.isEmpty else { throw ReshError("Unexpected snapshot request") }
-        return try responses.removeFirst().get()
-    }
-}
-
 final class RexBridgeStub: CommandRunning, @unchecked Sendable {
     let directory: URL
     let tools = Tools(rex: "/not/rex", zoxide: nil, fd: nil, rexApp: "/not/Rex.app")
@@ -94,10 +78,10 @@ final class RexBridgeStub: CommandRunning, @unchecked Sendable {
         self.hosts = hosts
     }
 
-    func openTransport(server: String) -> any RexDataTransport {
+    func openTransport(server: String, errors: [String: String] = [:]) -> any RexDataTransport {
         lock.lock(); defer { lock.unlock() }
         let endpoint = hosts.first { $0.server == server }?.endpoints.first ?? server
-        return Transport(endpoint: endpoint)
+        return Transport(endpoint: endpoint, errors: errors)
     }
 
     func run(_ executable: String, _ arguments: [String], timeout: TimeInterval, directory: String?) throws -> CommandResult {
@@ -112,13 +96,14 @@ final class RexBridgeStub: CommandRunning, @unchecked Sendable {
 
     private final class Transport: RexDataTransport, @unchecked Sendable {
         private let endpoint: String
+        private let errors: [String: String]
         private let lock = NSLock()
         private var running = true
         private var attached = false
         private var responses = [Data("{\"ready\":true}\n".utf8)]
         var isRunning: Bool { lock.lock(); defer { lock.unlock() }; return running }
 
-        init(endpoint: String) { self.endpoint = endpoint }
+        init(endpoint: String, errors: [String: String]) { self.endpoint = endpoint; self.errors = errors }
 
         func write(_ data: Data) throws -> Int {
             lock.lock(); defer { lock.unlock() }
@@ -132,7 +117,8 @@ final class RexBridgeStub: CommandRunning, @unchecked Sendable {
                 attached = true
                 response = ["result": ["sessions": []]]
             case "client.list":
-                response = ["result": ["clients": [["client_id": "client:test", "info": ["kind": "app", "platform": "macos"]]]]]
+                response = ["result": ["clients": [["client_id": endpoint == "home" ? "client:test" : "client:remote",
+                    "info": ["kind": "app", "platform": "macos", "label": "Laptop"]]]]]
             case "session.create":
                 let label = try #require(args["label"] as? String)
                 response = ["result": ["session_id": endpoint + "/" + label]]
@@ -143,7 +129,7 @@ final class RexBridgeStub: CommandRunning, @unchecked Sendable {
             default:
                 throw ReshError("Unexpected method: \(method)")
             }
-            var reply = try JSONSerialization.data(withJSONObject: response)
+            var reply = try JSONSerialization.data(withJSONObject: errors[method].map { ["error": $0] } ?? response)
             reply.append(10)
             responses.append(reply)
             return data.count

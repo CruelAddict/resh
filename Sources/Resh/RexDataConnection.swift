@@ -19,10 +19,6 @@ struct RexSnapshot: Decodable, Sendable {
     }
 }
 
-protocol RexSnapshotProviding: Sendable {
-    func snapshot(target: RexTarget, rexAppPID: Int32?) throws -> RexSnapshot
-}
-
 /// Rex reports a lost server connection as a Lua API error while keeping the
 /// script's stdin/stdout alive. Do not confuse that with an application error.
 func isRexTransportFailure(_ message: String) -> Bool {
@@ -77,7 +73,7 @@ private final class RexDataProcess: RexDataTransport, @unchecked Sendable {
 
 /// One supported CLI request/reply connection per server, shared by snapshots
 /// and session operations. Only reads may be retried after a lost reply.
-final class RexDataConnection: RexSnapshotProviding, RexAPICalling, @unchecked Sendable {
+final class RexDataConnection: RexAPICalling, @unchecked Sendable {
     private final class Connection {
         let transport: any RexDataTransport
         let server: String
@@ -165,6 +161,7 @@ final class RexDataConnection: RexSnapshotProviding, RexAPICalling, @unchecked S
                 var data = try JSONSerialization.data(withJSONObject: arguments)
                 data.append(10)
                 try check(request)
+                guard ProcessInfo.processInfo.systemUptime < deadline else { throw ConnectionTimeout() }
                 let written = try connection.transport.write(data)
                 sent = written > 0
                 guard written == data.count else { throw ClosedConnection() }
@@ -186,12 +183,13 @@ final class RexDataConnection: RexSnapshotProviding, RexAPICalling, @unchecked S
                 discard(server: server, request: request)
                 try check(request)
                 if !retryRead {
-                    if sent {
-                        throw ReshError("Rex did not confirm the request. It may have completed; the request was not retried.\n\(error.localizedDescription)",
-                            userMessage: "Rex didn’t confirm the operation. Check Rex before trying again.")
-                    }
-                    if error is ClosedConnection || error is ConnectionTimeout { throw ReshError("Can’t connect to Rex.") }
-                    throw error
+                    let message: String
+                    if error is ConnectionTimeout { message = "Request timed out." }
+                    else if error is ClosedConnection || error is POSIXError {
+                        message = sent ? "Lost connection to Rex." : "Can’t connect to Rex."
+                    } else if sent { message = "Invalid response from Rex." }
+                    else { throw error }
+                    throw ReshError("\(message) \(error.localizedDescription)", userMessage: message)
                 }
                 if error is ConnectionTimeout { throw ReshError("Can’t connect to Rex.") }
                 if error is ClosedConnection {

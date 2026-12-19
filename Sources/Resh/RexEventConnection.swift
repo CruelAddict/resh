@@ -4,7 +4,7 @@ import ReshCore
 
 struct RexAppClient: Decodable, Sendable {
     let client: String
-    let rexAppPID: Int32
+    let rexAppPID: Int32?
     private enum CodingKeys: String, CodingKey { case client, rexAppPID = "rex_app_pid" }
 }
 

@@ -94,7 +94,6 @@ extension PickerTests {
         model.prepare(service: service, sessions: sessions)
         #expect(model.scope == .sessions)
         model.changeScope(projects)
-        model.retry()
         await model.loadingTask?.value
         #expect(model.configuration.visibleSources.map(\.id) == [.sessions, projects])
         #expect(model.results.map(\.title) == ["Project one"])
@@ -123,11 +122,10 @@ extension PickerTests {
         model.startBackground()
         #expect(model.error?.contains(url.path) == true)
         #expect(model.error?.contains("resh service restart") == true)
-        #expect(!model.isConfigurationReady && !model.canRetry && !model.canCreateSession)
+        #expect(!model.isConfigurationReady && !model.canCreateSession)
         let error = model.error
 
         try "".write(to: url, atomically: true, encoding: .utf8)
-        model.retry()
         model.stopBackground()
         model.startBackground()
         await model.loadingTask?.value

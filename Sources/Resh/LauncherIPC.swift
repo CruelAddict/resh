@@ -7,6 +7,8 @@ struct LauncherRequest: Codable, Sendable {
     var operation = "show"
     var client: String?
     var currentSessionID: String?
+    var remoteHosts: Set<String>?
+    var switchDeadline: TimeInterval?
     var server: String?
     var config: String?
     var debug: Bool?
@@ -32,18 +34,16 @@ struct LauncherCommands {
     var sessions: [Candidate] = []
 
     func run(_ request: LauncherRequest) async throws -> [String: Any] {
-        let service = service.at(RexTarget(clientID: request.client, server: request.server ?? service.target.server))
-        var current: Candidate?
-        if let id = request.currentSessionID {
-            current = try await Task.detached { try service.session(id, candidates: sessions) }.value
-        }
+        let service = service.at(RexTarget(clientID: request.client, server: request.server ?? service.target.server,
+            remoteHosts: request.remoteHosts ?? []))
         switch request.operation {
         case "last":
-            guard let id = try await service.connectLast(from: current) else { return [:] }
+            let service = service.forSessionSwitch(until: request.switchDeadline ?? ReshService.switchDeadline)
+            guard let id = try await service.connectLast(from: request.currentSessionID, candidates: sessions) else { return [:] }
             return ["session_id": id]
         case "connect":
             guard let path = request.path, let cwd = request.cwd else { throw ReshError("The folder and calling directory are required.") }
-            let result = try await service.connect(path, configuration: configuration, cwd: cwd, from: current)
+            let result = try await service.connect(path, configuration: configuration, cwd: cwd, from: request.currentSessionID)
             return ["session_id": result.sessionID, "path": result.path]
         default:
             throw ReshError("Unknown session command: \(request.operation)")
@@ -72,7 +72,7 @@ enum LauncherIPC {
         let messageID = version == nil ? 1 : VersionedLauncherRequest.messageID
         var reply: Unmanaged<CFData>?
         let status = CFMessagePortSendRequest(port, messageID, payload as CFData,
-            1, request.changesSession ? 60 : 3, CFRunLoopMode.defaultMode.rawValue, &reply)
+            1, request.operation == "connect" ? 60 : 3, CFRunLoopMode.defaultMode.rawValue, &reply)
         // A host may close its port between discovery and this request while an
         // upgrade is stopping it. Only read-only status and idempotent quit may
         // treat that as absent; never retry a session operation or panel toggle.
@@ -80,7 +80,10 @@ enum LauncherIPC {
            request.operation == "status" || request.operation == "quit" { return nil }
         guard status == kCFMessagePortSuccess, let data = reply?.takeRetainedValue() else {
             if request.changesSession {
-                throw ReshError("The resh service did not return the session command's result (\(status)). It may have completed; the command was not retried.")
+                if status == kCFMessagePortSendTimeout || status == kCFMessagePortReceiveTimeout {
+                    throw ReshError("Request timed out.")
+                }
+                throw ReshError("Lost connection to the resh service.")
             }
             throw ReshError("The resh panel did not acknowledge the request (\(status)).")
         }

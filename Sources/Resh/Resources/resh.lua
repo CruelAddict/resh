@@ -70,14 +70,32 @@ for _, definition in ipairs({
   }
 end
 
-local function launch(ctx, arguments)
-  with_client(arguments, ctx)
+local function launch(ctx, last)
+  local arguments = with_client(last and { executable, "--last" } or { executable }, ctx)
   if ctx.session_id then
     table.insert(arguments, "--current-session")
     table.insert(arguments, ctx.session_id)
   end
-  local handle, err = rex.exec.start(arguments, { detach = true, stdout = false, stderr = false })
-  if not handle then error(tostring(err)) end
+  -- The invoking app already supplied its connected hosts with the key press.
+  if rex.servers and (ctx.origin == "key" or ctx.origin == "palette") then
+    for _, server in ipairs(rex.servers()) do
+      table.insert(arguments, "--remote-host")
+      table.insert(arguments, server)
+    end
+  end
+  if not last then
+    local handle, err = rex.exec.start(arguments, { detach = true, stdout = false, stderr = false })
+    if not handle then error(tostring(err), 0) end
+    return
+  end
+
+  local result, err = rex.exec(arguments, { timeout = 3 })
+  if not result then error(tostring(err), 0) end
+  if result.timed_out then error("resh: Request timed out.", 0) end
+  if not result.ok then
+    local message = (result.stderr or ""):gsub("%s+$", "")
+    error(message ~= "" and message or "resh: Couldn’t switch to the previous session.", 0)
+  end
 end
 
 rex.action{
@@ -86,7 +104,7 @@ rex.action{
   description = "Find a folder or switch to a Rex session.",
   category = "Session",
   args = { type = "object", additionalProperties = false },
-  run = function(ctx) launch(ctx, { executable }) end,
+  run = function(ctx) launch(ctx, false) end,
 }
 
 rex.bind("cmd+[KeyS]", "resh")
@@ -97,7 +115,7 @@ rex.action{
   description = "Toggle between the last two sessions opened through resh.",
   category = "Session",
   args = { type = "object", additionalProperties = false },
-  run = function(ctx) launch(ctx, { executable, "--last" }) end,
+  run = function(ctx) launch(ctx, true) end,
 }
 
 rex.bind("cmd+[KeyL]", "resh_last")

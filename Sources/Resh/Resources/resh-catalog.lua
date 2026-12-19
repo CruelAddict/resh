@@ -44,8 +44,8 @@ local function publish_clients()
   local clients = {}
   app_clients = {}
   for _, client in ipairs(call("client.list", { kinds = { "app" } }).clients or {}) do
-    if client.info and client.info.platform == "macos" and client.principal and client.principal.pid then
-      table.insert(clients, { client = client.client_id, rex_app_pid = client.principal.pid })
+    if client.info and client.info.platform == "macos" and client.connection_state ~= "lost" then
+      table.insert(clients, { client = client.client_id, rex_app_pid = client.principal and client.principal.pid })
       app_clients[client.client_id] = true
     end
   end
